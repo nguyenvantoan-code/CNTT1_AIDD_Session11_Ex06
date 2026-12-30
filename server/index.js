@@ -26,6 +26,16 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+const getServerNow = (now = new Date()) => ({
+  today: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`,
+  currentTime: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
+});
+
+const isBookingUnstarted = (booking, serverNow) => (
+  booking.date > serverNow.today
+  || (booking.date === serverNow.today && booking.startTime > serverNow.currentTime)
+);
+
 const send = (response, status, body) => {
   response.writeHead(status, {'content-type': 'application/json; charset=utf-8'});
   response.end(JSON.stringify(body));
@@ -196,34 +206,38 @@ createServer(async (request, response) => {
     const existing = db.prepare('SELECT id, status, series_id AS seriesId, date, start_time AS startTime FROM bookings WHERE id = ?').get(bookingId);
     if (!existing) return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
 
-    const now = new Date();
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    const currentTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const serverNow = getServerNow();
 
     let cancelledIds = [];
     if (scope === 'following' && existing.seriesId) {
-      cancelledIds = db
+      const candidates = db
         .prepare(
-          "SELECT id FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' AND (date > ? OR (date = ? AND start_time > ?)) ORDER BY date ASC, id ASC",
+          "SELECT id, date, start_time AS startTime FROM bookings WHERE series_id = ? AND date >= ? AND status = 'booked' ORDER BY date ASC, id ASC",
         )
-        .all(existing.seriesId, existing.date, today, today, currentTime)
+        .all(existing.seriesId, existing.date);
+      cancelledIds = candidates
+        .filter((row) => isBookingUnstarted(row, serverNow))
         .map((row) => row.id);
+
       if (cancelledIds.length > 0) {
-        db.prepare(
-          "UPDATE bookings SET status = 'cancelled' WHERE series_id = ? AND date >= ? AND status = 'booked' AND (date > ? OR (date = ? AND start_time > ?))",
-        ).run(existing.seriesId, existing.date, today, today, currentTime);
+        const cancelStmt = db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?");
+        db.exec('BEGIN');
+        try {
+          for (const id of cancelledIds) cancelStmt.run(id);
+          db.exec('COMMIT');
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
       } else if (existing.status === 'booked') {
         return send(response, 409, {error: 'Không thể hủy lịch đã bắt đầu hoặc đã qua'});
       }
-    } else {
-      if (existing.status === 'booked') {
-        const notStarted = existing.date > today || (existing.date === today && existing.startTime > currentTime);
-        if (!notStarted) {
-          return send(response, 409, {error: 'Không thể hủy lịch đã bắt đầu hoặc đã qua'});
-        }
-        db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
-        cancelledIds = [bookingId];
+    } else if (existing.status === 'booked') {
+      if (!isBookingUnstarted(existing, serverNow)) {
+        return send(response, 409, {error: 'Không thể hủy lịch đã bắt đầu hoặc đã qua'});
       }
+      db.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").run(bookingId);
+      cancelledIds = [bookingId];
     }
 
     return send(response, 200, {ok: true, id: bookingId, status: 'cancelled', cancelledIds});
