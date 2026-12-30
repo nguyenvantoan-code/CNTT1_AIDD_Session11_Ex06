@@ -66,6 +66,7 @@ test('tiêu chí 2b: hủy lịch đã bắt đầu trong hôm nay thì bị t�
 test('tiêu chí 3: hủy các buổi còn lại chỉ hủy những buổi chưa bắt đầu', async () => {
   const startDate = offsetDays(-7);
   const created = await app.book({
+    roomId: 2,
     date: startDate,
     startTime: '00:00',
     endTime: '00:30',
